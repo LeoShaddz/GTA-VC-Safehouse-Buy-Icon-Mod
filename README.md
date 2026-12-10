@@ -2,6 +2,8 @@
 
 This mod adds icons for purchasable safehouses to the minimap and map. It does not include icons for assets, as Silent Patch already handles that.
 
+![Screenshot](https://i.imgur.com/HeLMROc.jpeg)
+
 # Installation
 
 1. Install the Ultimate Asi Loader and Modloader in in the game's root folder
