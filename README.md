@@ -2,7 +2,7 @@
 
 This mod adds icons for purchasable safehouses to the minimap and map. It does not include icons for assets, as Silent Patch already handles that.
 
-![Screenshot](https://i.imgur.com/wlLqV5S.jpeg)
+![Screenshot](https://i.imgur.com/wCVWuM3.png)
 
 # Installation
 
