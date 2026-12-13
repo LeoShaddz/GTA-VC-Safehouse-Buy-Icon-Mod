@@ -22,6 +22,15 @@
 //    rotativo (0x4C2E70) em 0x4C43E6, ANTES dos blips, dentro de CRadar::DrawBlips (0x4C4200).
 //    O plugin adia esse desenho e o refaz logo depois que DrawBlips termina (chamadores em
 //    0x49B34C e 0x55AB18), com os mesmos estados de render, deixando o marcador por cima.
+//  - Ordem dos icones (DrawUnderMissionIcons=1 no .ini): o icone de compra e desenhado ANTES de todos os outros
+//    icones (por baixo dos icones de missao, Ken etc. e tambem dos icones que outros mods desenham na entrada de
+//    DrawBlips, como o GTAVCSideMissionIcons). Durante DrawBlips o blip de compra fica com a flag "em uso" = 0 (os
+//    lacos do jogo o ignoram) e e desenhado por este plugin com a rotina 0x4C5680 NO SEU DESVIO DO CALL de DrawBlips,
+//    ANTES de chamar o DrawBlips (que e onde esses outros mods desenham), tanto no minimapa quanto no mapa grande.
+//    Com DrawUnderMissionIcons=0 a ordem e a original do jogo (o blip e desenhado junto com os demais, na ordem da
+//    lista de blips).
+//  - Com o MenuMapVC.asi, o mapa interativo e desenhado por ele (ver HookMM): o icone de compra sai numa
+//    primeira passada, antes dos demais blips.
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -47,6 +56,12 @@ static const DWORD CALL_BLIPS_A   = 0x49B34C;   // call DrawBlips (radar/HUD)
 static const DWORD CALL_BLIPS_B   = 0x55AB18;   // call DrawBlips (mapa)
 static const DWORD FN_RENDERSTATE = 0x649BA0;   // RwRenderStateSet(state, value) cdecl
 static const DWORD CALL_CENTRE    = 0x4C43E6;   // call DrawRotatingRadarSprite (marcador do jogador)
+static const DWORD FN_DRAWBLIP_COORD = 0x4C5680; // desenha UM blip de coordenada/contato (indice, cdecl) - chamado pelos lacos de DrawBlips
+static const DWORD ADDR_MAPMODE   = 0x869665;   // byte: 0 = minimapa, !=0 = mapa grande
+static const DWORD ADDR_SKIP1     = 0x7E46F5;   // DrawBlips nao desenha se == 1
+static const DWORD ADDR_SKIP2     = 0xA10B45;   // DrawBlips nao desenha se == 0
+static const DWORD ADDR_SKIP3     = 0xA10B2A;   // DrawBlips nao desenha se == 2
+static const DWORD ADDR_MAPFLAG   = 0xA10B15;   // no mapa grande os blips so sao desenhados se == 0
 static const DWORD FN_ROTSPRITE   = 0x4C2E70;   // (sprite*, x, y, angulo, alpha) cdecl
 static const DWORD TRACE_BASE     = 0x7D7D38;
 static const int   TRACE_COUNT    = 75;
@@ -56,6 +71,7 @@ static const int   OFF_X          = 0x0C;
 static const int   OFF_Y          = 0x10;
 static const int   OFF_GEN        = 0x24;
 static const int   OFF_INUSE      = 0x27;
+static const int   OFF_DISPLAY    = 0x32;       // WORD: < 2 = o MenuMapVC nao desenha o blip
 static const int   OFF_SPRITE     = 0x34;
 static const int   BLIP_COORD     = 4;
 static const int   SPRITE_SAVE    = 19;         // radar_save
@@ -96,7 +112,13 @@ static int     gDelayMs = 0;                // espera antes de criar o icone (0 
 static int     gShortRange = 1;             // 1 = curto alcance (igual as lojas do jogo)
 static int     gLogged = 0;
 static int     gPlayerOnTop = 1;            // 1 = marcador do jogador por cima dos outros icones
-static bool    gTopActive = false;          // ganchos de DrawBlips instalados
+static bool    gTopActive = false;          // gancho do marcador do jogador instalado
+static int     gUnder = 1;                  // DrawUnderMissionIcons: 1 = icone de compra por baixo dos de missao
+static bool    gOrderActive = false;        // icone de compra desenhado por baixo (ganchos de DrawBlips instalados e gUnder=1)
+static bool    gDrawnEarly = false;         // o icone de compra ja foi desenhado neste quadro, antes do DrawBlips
+static int     gHide[7];                    // indices dos blips de compra ocultados durante DrawBlips
+static unsigned char gHideOld[7];
+static int     gHideN = 0;
 static bool    gInBlips = false;            // dentro de DrawBlips
 static bool    gCentreValid = false;
 static int     gCentreArgs[5];
@@ -244,10 +266,126 @@ static void Update()
     }
 }
 
+// ---- Ordem de desenho: o icone de compra fica POR BAIXO dos demais (icones de missao, Ken etc.) ----
+// O DrawBlips desenha os blips em varias passadas; aqui os blips de compra sao ocultados (flag "em uso" = 0) para
+// os lacos do jogo nao os desenharem, e sao desenhados por nos ANTES de todos os outros, com a mesma rotina que
+// os lacos usam para blips de coordenada (0x4C5680).
+static void UnhideBuyBlips()
+{
+    for (int k = 0; k < gHideN; k++) EntryAt(gHide[k])[OFF_INUSE] = gHideOld[k];
+    gHideN = 0;
+}
+
+static void HideBuyBlips()
+{
+    gHideN = 0;
+    for (int i = 0; i < 7; i++)
+    {
+        if (gSH[i].handle == -1 || !TrackedAlive(gSH[i])) continue;
+        int idx = gSH[i].handle & 0xFFFF;
+        unsigned char* e = EntryAt(idx);
+        gHide[gHideN] = idx; gHideOld[gHideN] = e[OFF_INUSE];
+        e[OFF_INUSE] = 0;
+        gHideN++;
+    }
+}
+
+static void DrawBuyBlips()
+{
+    for (int k = 0; k < gHideN; k++) ((void (__cdecl*)(int))FN_DRAWBLIP_COORD)(gHide[k]);
+}
+
+// ---- MenuMapVC.asi (mapa interativo) ----
+// O MenuMapVC desenha o mapa e depois percorre ele mesmo a lista de blips, em ordem de indice, numa funcao
+// (RVA 0x1E630, chamada em RVA 0x1FFE0, thiscall). Para o icone de compra ficar por baixo, a funcao e chamada
+// duas vezes: 1a) so com os blips de compra visiveis; 2a) com todos os outros. O MenuMapVC ignora blips com
+// "display" < 2, e e isso que se usa para esconder (o flag "em uso" nao e mexido: outros mods usam ele para
+// achar posicoes livres da lista). O marcador do jogador, que ele desenha depois do laco, sai nas duas
+// chamadas (a segunda cobre a primeira).
+static const DWORD MM_RVA_CALL    = 0x0001FFE0;
+static const DWORD MM_RVA_FUNC    = 0x0001E630;
+static const DWORD MM_RVA_LISTPTR = 0x0005CAE4;
+typedef void (__fastcall *MMFn_t)(void* self, void* edxUnused);
+static MMFn_t gMMNext = NULL;
+static bool   gMMTried = false;
+static int    gMMLog = 0;
+
+static void __fastcall HookMM(void* self, void* edxUnused)
+{
+    bool isBuy[TRACE_COUNT];
+    int nBuy = 0;
+    memset(isBuy, 0, sizeof(isBuy));
+    for (int i = 0; i < 7; i++)
+    {
+        if (gSH[i].handle == -1 || !TrackedAlive(gSH[i])) continue;
+        isBuy[gSH[i].handle & 0xFFFF] = true;
+        nBuy++;
+    }
+    if (!nBuy) { gMMNext(self, edxUnused); return; }
+
+    unsigned short saved[TRACE_COUNT];
+    bool hidden[TRACE_COUNT];
+
+    // 1a chamada: so os blips de compra
+    for (int i = 0; i < TRACE_COUNT; i++)
+    {
+        unsigned char* e = EntryAt(i);
+        hidden[i] = false;
+        if (!isBuy[i] && e[OFF_INUSE]) { saved[i] = *(unsigned short*)(e + OFF_DISPLAY); *(unsigned short*)(e + OFF_DISPLAY) = 0; hidden[i] = true; }
+    }
+    gMMNext(self, edxUnused);
+    for (int i = 0; i < TRACE_COUNT; i++) if (hidden[i]) *(unsigned short*)(EntryAt(i) + OFF_DISPLAY) = saved[i];
+
+    // 2a chamada: tudo, menos os blips de compra
+    for (int i = 0; i < TRACE_COUNT; i++)
+    {
+        unsigned char* e = EntryAt(i);
+        hidden[i] = false;
+        if (isBuy[i]) { saved[i] = *(unsigned short*)(e + OFF_DISPLAY); *(unsigned short*)(e + OFF_DISPLAY) = 0; hidden[i] = true; }
+    }
+    gMMNext(self, edxUnused);
+    for (int i = 0; i < TRACE_COUNT; i++) if (hidden[i]) *(unsigned short*)(EntryAt(i) + OFF_DISPLAY) = saved[i];
+
+    if (gMMLog < 3) { gMMLog++; Log("MenuMapVC: mapa desenhado em 2 passadas (%d icone(s) de compra por baixo)", nBuy); }
+}
+
+// Instalado so depois do primeiro DrawBlips: ai todos os .asi ja carregaram e, se o GTAVCSideMissionIcons tambem
+// desviou essa chamada, ele ja o fez - o nosso desvio entra na frente dele (encadeado).
+static void InstallMMHook()
+{
+    HMODULE mm = GetModuleHandleA("MenuMapVC.asi");
+    if (!mm) { Log("MenuMapVC.asi nao carregado: mapa do jogo normal."); return; }
+    BYTE* base = (BYTE*)mm;
+    BYTE* site = base + MM_RVA_CALL;
+    BYTE* func = base + MM_RVA_FUNC;
+    static const BYTE funcSig[8] = { 0x53, 0x8B, 0xDC, 0x83, 0xEC, 0x08, 0x83, 0xE4 };
+    bool ok = false;
+    __try
+    {
+        ok = site[0] == 0xE8 && memcmp(func, funcSig, 8) == 0 && *(DWORD*)(base + MM_RVA_LISTPTR) == TRACE_BASE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) { Log("MenuMapVC.asi encontrado, mas e uma versao diferente da esperada: icone de compra nao fica por baixo no mapa dele."); return; }
+    DWORD target = (DWORD)(site + 5) + *(int*)(site + 1);
+    DWORD old;
+    if (!VirtualProtect(site + 1, 4, PAGE_EXECUTE_READWRITE, &old)) { Log("ERRO: VirtualProtect falhou no MenuMapVC"); return; }
+    gMMNext = (MMFn_t)target;
+    *(int*)(site + 1) = (int)((DWORD)&HookMM - (DWORD)(site + 5));
+    VirtualProtect(site + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    Log("MenuMapVC.asi encontrado: mapa interativo desviado (destino anterior %p%s).", (void*)target, (BYTE*)target == func ? "" : ", outro mod ja o desviava - encadeado");
+}
+
 static void __cdecl HookRadar(int a, int b, int c, int d)
 {
+    if (gOrderActive) UnhideBuyBlips();     // Update() precisa enxergar os blips
     Update();               // antes do desenho: o icone ja pode sair neste mesmo frame
     OrigDraw(a, b, c, d);
+    if (gOrderActive)
+    {
+        HideBuyBlips();     // os lacos do jogo nao desenham o blip de compra
+        if (!gDrawnEarly) DrawBuyBlips();   // normalmente ja foi desenhado antes do DrawBlips (HookDrawBlips)
+    }
 }
 
 // Marcador do jogador: adiado para depois dos blips
@@ -267,8 +405,30 @@ static void __cdecl HookDrawBlips(void)
 {
     gCentreValid = false;
     gInBlips = true;
+    gDrawnEarly = false;
+    if (gOrderActive)
+    {
+        const bool bigMap = *(volatile unsigned char*)ADDR_MAPMODE != 0;
+        if (!bigMap)
+        {
+            UnhideBuyBlips();
+            Update();                  // minimapa: cria/remove o icone antes de desenhar (o HookRadar so roda dentro do DrawBlips)
+        }
+        HideBuyBlips();
+        // Mesmas condicoes que o inicio do DrawBlips usa para desenhar (no mapa grande, mais a flag do mapa)
+        if (*(volatile unsigned char*)ADDR_SKIP1 != 1 && *(volatile unsigned char*)ADDR_SKIP2 != 0 &&
+            *(volatile unsigned char*)ADDR_SKIP3 != 2 && (!bigMap || *(volatile unsigned char*)ADDR_MAPFLAG == 0))
+        {
+            RenderState_t rs0 = (RenderState_t)FN_RENDERSTATE;
+            rs0(8, 0); rs0(6, 0); rs0(12, 1); rs0(10, 5); rs0(11, 6); rs0(14, 0);   // mesmos estados que DrawBlips usa
+            DrawBuyBlips();            // ANTES do DrawBlips: por baixo dos icones de missao (inclusive os de outros mods)
+            gDrawnEarly = true;
+        }
+    }
     OrigDrawBlips();
+    if (gOrderActive) UnhideBuyBlips();
     gInBlips = false;
+    if (!gMMTried) { gMMTried = true; if (gOrderActive) InstallMMHook(); }
     if (gCentreValid)
     {
         gCentreValid = false;
@@ -318,28 +478,33 @@ static bool Install()
         if (!PatchCall(sites[i].addr, sites[i].expect, sites[i].fn, &o)) return false;
     OrigDraw = (Draw_t)FN_DRAWSPRITE;
 
-    // Opcional: marcador do jogador por cima (se algo nao bater, o resto do mod continua normal)
-    if (gPlayerOnTop)
+    // Ganchos de DrawBlips (icone de compra por baixo dos demais) e, opcionalmente, marcador do jogador por cima.
     {
         const DWORD a = CALL_BLIPS_A, b = CALL_BLIPS_B, c = CALL_CENTRE;
-        bool ok = !IsBadReadPtr((void*)a, 5) && !IsBadReadPtr((void*)b, 5) && !IsBadReadPtr((void*)c, 5) &&
-                  *(unsigned char*)a == 0xE8 && *(unsigned char*)b == 0xE8 && *(unsigned char*)c == 0xE8 &&
-                  a + 5 + *(int*)(a + 1) == FN_DRAWBLIPS && b + 5 + *(int*)(b + 1) == FN_DRAWBLIPS &&
-                  c + 5 + *(int*)(c + 1) == FN_ROTSPRITE;
-        if (ok)
+        bool okBlips = !IsBadReadPtr((void*)a, 5) && !IsBadReadPtr((void*)b, 5) &&
+                       *(unsigned char*)a == 0xE8 && *(unsigned char*)b == 0xE8 &&
+                       a + 5 + *(int*)(a + 1) == FN_DRAWBLIPS && b + 5 + *(int*)(b + 1) == FN_DRAWBLIPS;
+        bool okCentre = gPlayerOnTop && !IsBadReadPtr((void*)c, 5) && *(unsigned char*)c == 0xE8 &&
+                        c + 5 + *(int*)(c + 1) == FN_ROTSPRITE;
+        if (okBlips && (gUnder || gPlayerOnTop))
         {
             DWORD t;
             OrigDrawBlips = (DrawBlips_t)FN_DRAWBLIPS;
             OrigRot = (RotDraw_t)FN_ROTSPRITE;
             if (PatchCall(a, FN_DRAWBLIPS, (void*)HookDrawBlips, &t) &&
-                PatchCall(b, FN_DRAWBLIPS, (void*)HookDrawBlips, &t) &&
-                PatchCall(c, FN_ROTSPRITE, (void*)HookCentre, &t))
-                gTopActive = true;
+                PatchCall(b, FN_DRAWBLIPS, (void*)HookDrawBlips, &t))
+            {
+                gOrderActive = gUnder != 0;
+                if (okCentre && PatchCall(c, FN_ROTSPRITE, (void*)HookCentre, &t)) gTopActive = true;
+                else if (gPlayerOnTop) Log("PlayerMarkerOnTop: falha ao aplicar o patch");
+            }
             else
-                Log("PlayerMarkerOnTop: falha ao aplicar o patch");
+                Log("DrawBlips: falha ao aplicar o patch - icone de compra na ordem original");
         }
+        else if (!okBlips)
+            Log("DrawBlips: codigo do jogo diferente do esperado - ordem de desenho original, PlayerMarkerOnTop desativado");
         else
-            Log("PlayerMarkerOnTop: codigo do jogo diferente do esperado - opcao desativada");
+            Log("DrawUnderMissionIcons=0 e PlayerMarkerOnTop=0: ordem de desenho original do jogo.");
     }
     return true;
 }
@@ -357,6 +522,7 @@ static void Init()
     gDelayMs = GetPrivateProfileIntA("Main", "DelayMs", 0, gIni);
     gShortRange = GetPrivateProfileIntA("Main", "ShortRange", 1, gIni);
     gPlayerOnTop = GetPrivateProfileIntA("Main", "PlayerMarkerOnTop", 1, gIni) != 0;
+    gUnder = GetPrivateProfileIntA("Main", "DrawUnderMissionIcons", 1, gIni) != 0;
     if (gDelayMs < 0) gDelayMs = 0;
     for (int i = 0; i < 7; i++)
     {
@@ -366,7 +532,7 @@ static void Init()
     }
 
     if (!Install()) { Log("Codigo do jogo diferente do esperado - mod desativado"); return; }
-    Log("Ativo: sprite=%d display=%d delay=%dms curtoAlcance=%d marcadorNoTopo=%d", gSprite, gDisplay, gDelayMs, gShortRange, gTopActive ? 1 : 0);
+    Log("Ativo: sprite=%d display=%d delay=%dms curtoAlcance=%d marcadorNoTopo=%d iconePorBaixo=%d (DrawUnderMissionIcons=%d)", gSprite, gDisplay, gDelayMs, gShortRange, gTopActive ? 1 : 0, gOrderActive ? 1 : 0, gUnder);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
